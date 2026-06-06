@@ -22,6 +22,26 @@ from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 from zoneinfo import ZoneInfo
 
+OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
+OPENROUTER_MODEL = "nvidia/nemotron-3-super-120b-a12b:free"
+
+ANALYSIS_PROMPT = """\
+You are a markets analyst. Read this Trump post and reply in EXACTLY this format with NO extra text, preamble, or explanation:
+
+SENTIMENT: BULLISH
+1. What happened: one short sentence.
+2. Why it matters: one short sentence.
+3. What to watch next: one short sentence.
+TICKERS: $AAPL,$TSLA
+
+Rules:
+- SENTIMENT must be BULLISH or BEARISH only.
+- Each of the 3 points is ONE short sentence, plain English, no jargon, fully completed.
+- TICKERS: list any US stock or ETF tickers directly affected by this post. Use NONE if none apply.
+- Output exactly 5 lines. No extra text before or after.
+
+Post: {post_text}"""
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(message)s",
@@ -93,6 +113,68 @@ def format_post(post: dict) -> str:
         f"🕐 {sgt}  |  {et}\n\n"
         f"{content}\n\n"
         f"[View post]({url})"
+    )
+
+
+# ── LLM analysis ─────────────────────────────────────────────────────────────
+
+def analyze_post(post_text: str, api_key: str) -> str:
+    payload = json.dumps({
+        "model": OPENROUTER_MODEL,
+        "messages": [{"role": "user", "content": ANALYSIS_PROMPT.format(post_text=post_text)}],
+    }).encode()
+    req = Request(
+        OPENROUTER_URL,
+        data=payload,
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        },
+        method="POST",
+    )
+    try:
+        with urlopen(req, timeout=30) as resp:
+            data = json.loads(resp.read().decode())
+        return data["choices"][0]["message"]["content"].strip()
+    except HTTPError as e:
+        body = e.read().decode(errors="replace")
+        raise RuntimeError(f"OpenRouter HTTP {e.code}: {body}") from e
+
+
+def format_analysis(raw: str) -> str:
+    sentiment = "❓"
+    what, why, watch, tickers = "", "", "", ""
+    found_sentiment = found_1 = found_2 = found_3 = found_t = False
+
+    # walk in reverse — first match per field is the model's final answer
+    for line in reversed(raw.strip().splitlines()):
+        line = line.strip()
+        if not found_sentiment and line.upper().startswith("SENTIMENT:"):
+            val = line.split(":", 1)[1].strip().upper()
+            sentiment = "📈 BULLISH" if "BULLISH" in val else "📉 BEARISH"
+            found_sentiment = True
+        elif not found_3 and line.startswith("3."):
+            watch = line.split(":", 1)[-1].strip()
+            found_3 = True
+        elif not found_2 and line.startswith("2."):
+            why = line.split(":", 1)[-1].strip()
+            found_2 = True
+        elif not found_1 and line.startswith("1."):
+            what = line.split(":", 1)[-1].strip()
+            found_1 = True
+        elif not found_t and line.upper().startswith("TICKERS:"):
+            val = line.split(":", 1)[1].strip()
+            tickers = "" if val.upper() == "NONE" else val
+            found_t = True
+
+    ticker_line = f"\n*Relevant Tickers:* {tickers}" if tickers else ""
+    return (
+        f"🧠 *{sentiment}*\n\n"
+        f"*What happened:* {what}\n"
+        f"*Why it matters:* {why}\n"
+        f"*Watch next:* {watch}"
+        f"{ticker_line}"
     )
 
 
@@ -169,6 +251,7 @@ def handle_updates(token: str, offset: int | None, target_username: str, chat_id
 def main() -> None:
     cfg = load_config()
     token = cfg["telegram_token"]
+    openrouter_key = cfg.get("openrouter_api_key", "").strip()
     target_username = cfg.get("telegram_username", "").strip().lstrip("@")
     interval = int(cfg.get("poll_interval_seconds", 60))
 
@@ -207,6 +290,9 @@ def main() -> None:
                     if chat_id_ref[0]:
                         try:
                             send_message(token, chat_id_ref[0], format_post(posts[0]))
+                            if openrouter_key:
+                                analysis = analyze_post(strip_html(posts[0].get("content", "")), openrouter_key)
+                                send_message(token, chat_id_ref[0], format_analysis(analysis))
                         except Exception as e:
                             log.error("Failed to send startup message: %s", e)
                 first_run = False
@@ -216,6 +302,9 @@ def main() -> None:
                     if chat_id_ref[0]:
                         try:
                             send_message(token, chat_id_ref[0], format_post(post))
+                            if openrouter_key:
+                                analysis = analyze_post(strip_html(post.get("content", "")), openrouter_key)
+                                send_message(token, chat_id_ref[0], format_analysis(analysis))
                         except Exception as e:
                             log.error("Failed to send Telegram message: %s", e)
                     else:
