@@ -5,6 +5,6 @@ RUN apk add --no-cache tzdata
 
 WORKDIR /app
 
-COPY telegramBot.py analyseFeed.py ./
+COPY telegramBot.py analyseFeed.py secrets.json ./
 
 CMD ["python", "telegramBot.py"]
