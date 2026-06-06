@@ -1,0 +1,12 @@
+services:
+  trump-monitor:
+    build: .
+    restart: unless-stopped
+    volumes:
+      # mount config outside the image so you can edit keys without rebuilding
+      - ./secrets.json:/app/secrets.json:ro
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
